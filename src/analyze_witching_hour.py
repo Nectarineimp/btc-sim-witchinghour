@@ -295,7 +295,7 @@ def generate_witching_hour_chart(
     # --- Top Panel: Probability Densities ---
     # Scale PDF to probability per $1,000 strike interval for intuitive reading
     q_scaled = q_pdf * 1000.0
-    ax_pdf.plot(strike_grid, q_scaled, color="#1D4E89", lw=2.2, label=f"Deribit Implied (Q) — Median: ${q_stats['p50']:,.0f}")
+    ax_pdf.plot(strike_grid, q_scaled, color="#1D4E89", lw=2.2, label=f"Deribit Implied (Q) — Median: \${q_stats['p50']:,.0f}")
     ax_pdf.fill_between(strike_grid, q_scaled, color="#1D4E89", alpha=0.14)
 
     if p_pdf is not None and p_stats is not None:
@@ -305,7 +305,7 @@ def generate_witching_hour_chart(
             p_scaled,
             color="#D95F02",
             lw=2.2,
-            label=f"WhiteLightning (P, {wl_band}) — Median: ${p_stats['p50']:,.0f}",
+            label=f"WhiteLightning (P, {wl_band}) — Median: \${p_stats['p50']:,.0f}",
         )
         ax_pdf.fill_between(strike_grid, p_scaled, color="#D95F02", alpha=0.14)
 
@@ -320,9 +320,9 @@ def generate_witching_hour_chart(
     title_str = f"BTC Witching Hour: {year}-Q{quarter} Quarterly Expiry ({exp_date}, {dte:.1f} DTE)"
     if p_stats is not None:
         div = p_stats["p50"] - q_stats["p50"]
-        subtitle_str = f"P vs. Q Median Divergence: {div:+,.0f} USD  |  Deribit P10–P90: ${q_stats['p10']/1e3:.1f}k–${q_stats['p90']/1e3:.1f}k  |  WL P10–P90: ${p_stats['p10']/1e3:.1f}k–${p_stats['p90']/1e3:.1f}k"
+        subtitle_str = f"P vs. Q Median Divergence: {div:+,.0f} USD  |  Deribit P10–P90: \${q_stats['p10']/1e3:.1f}k–\${q_stats['p90']/1e3:.1f}k  |  WL P10–P90: \${p_stats['p10']/1e3:.1f}k–\${p_stats['p90']/1e3:.1f}k"
     else:
-        subtitle_str = f"Deribit Implied P10–P90: ${q_stats['p10']/1e3:.1f}k–${q_stats['p90']/1e3:.1f}k"
+        subtitle_str = f"Deribit Implied P10–P90: \${q_stats['p10']/1e3:.1f}k–\${q_stats['p90']/1e3:.1f}k"
 
     ax_pdf.set_title(f"{title_str}\n{subtitle_str}", fontsize=11.5, fontweight="bold", pad=12, color="#111111")
 
@@ -443,14 +443,14 @@ def main() -> int:
         print(f"\n=== WITCHING HOUR ANALYSIS: {year}-Q{quarter} (Expiry: {exp_date}, {dte:.1f} DTE) ===")
         print(f"Forward Reference: ${forward:,.2f} | Max Pain: ${max_pain:,.0f}")
         print(
-            f"Deribit Q-Dist   -> Median: ${q_stats['p50']:,.0f} | Mean: ${q_stats['mean']:,.0f} "
-            f"| P10–P90: ${q_stats['p10']:,.0f} – ${q_stats['p90']:,.0f}"
+            f"Deribit Q-Dist   -> Median: \${q_stats['p50']:,.0f} | Mean: \${q_stats['mean']:,.0f} "
+            f"| P10–P90: \${q_stats['p10']:,.0f} – \${q_stats['p90']:,.0f}"
         )
         if p_stats:
             median_diff = p_stats["p50"] - q_stats["p50"]
             print(
-                f"WhiteLightning P -> Median: ${p_stats['p50']:,.0f} | Mean: ${p_stats['mean']:,.0f} "
-                f"| P10–P90: ${p_stats['p10']:,.0f} – ${p_stats['p90']:,.0f} ({args.wl_band} band)"
+                f"WhiteLightning P -> Median: \${p_stats['p50']:,.0f} | Mean: \${p_stats['mean']:,.0f} "
+                f"| P10–P90: \${p_stats['p10']:,.0f} – \${p_stats['p90']:,.0f} ({args.wl_band} band)"
             )
             print(f"P vs Q Median Divergence: {median_diff:+,.0f} USD")
 
