@@ -1,4 +1,3 @@
-cat << 'EOF' > src/analyze_witching_hour.py
 import argparse
 import re
 import sys
@@ -13,6 +12,7 @@ import numpy as np
 import pandas as pd
 from scipy.interpolate import PchipInterpolator
 from scipy.stats import norm
+from scipy.optimize import least_squares
 
 QUARTER_END_MONTH = {1: 3, 2: 6, 3: 9, 4: 12}
 QUANTILE_PROBS = np.array([0.05, 0.16, 0.50, 0.84, 0.95])
@@ -50,24 +50,47 @@ def compute_breeden_litzenberger(
 ) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
     """
     Extracts the risk-neutral PDF (Q) and CDF from the Deribit option chain
-    using Black-76 and a shape-preserving PCHIP interpolator over the IV smile.
+    using Black-76 and an OI-weighted Gatheral SVI fit over total implied variance.
     """
     liquid = df[df["open_interest_btc"] > 0].copy()
-    if liquid["strike"].nunique() < 4:
+    if liquid["strike"].nunique() < 5:
         liquid = df.copy()
 
     F = float(liquid["underlying_price"].iloc[0])
     T = float(liquid["days_to_expiration"].iloc[0]) / 365.25
 
-    smile = liquid.groupby("strike")["mark_iv"].mean().sort_index() / 100.0
-    strikes = smile.index.to_numpy(dtype=float)
-    ivs = smile.to_numpy(dtype=float)
+    grouped = (
+        liquid.groupby("strike")
+        .agg(mark_iv=("mark_iv", "mean"), oi=("open_interest_btc", "sum"))
+        .sort_index()
+    )
+    strikes = grouped.index.to_numpy(dtype=float)
+    ivs = grouped["mark_iv"].to_numpy(dtype=float) / 100.0
+    weights = np.sqrt(np.clip(grouped["oi"].to_numpy(dtype=float), 1.0, None))
 
-    iv_interp = PchipInterpolator(strikes, ivs, extrapolate=True)
+    k_obs = np.log(strikes / F)
+    w_obs = (ivs**2) * T
+
+    def svi_w(params: np.ndarray, k_arr: np.ndarray) -> np.ndarray:
+        a, b, rho, m, sigma = params
+        return a + b * (rho * (k_arr - m) + np.sqrt((k_arr - m) ** 2 + sigma**2))
+
+    w_atm = float(np.interp(0.0, k_obs, w_obs))
+    p0 = np.array([w_atm * 0.5, 0.1, -0.2, 0.0, 0.2])
+    bounds = ([-np.inf, 1e-6, -0.999, -2.0, 1e-4], [np.inf, 5.0, 0.999, 2.0, 5.0])
+
+    res = least_squares(
+        lambda p: weights * (svi_w(p, k_obs) - w_obs),
+        p0,
+        bounds=bounds,
+    )
+
     strike_grid = np.linspace(strikes.min(), strikes.max(), grid_points)
     dK = strike_grid[1] - strike_grid[0]
+    k_grid = np.log(strike_grid / F)
 
-    smooth_ivs = np.clip(iv_interp(strike_grid), 0.05, 3.0)
+    w_grid = np.clip(svi_w(res.x, k_grid), 1e-6, None)
+    smooth_ivs = np.clip(np.sqrt(w_grid / T), 0.05, 3.0)
     call_prices = black76_call(F, strike_grid, T, r, smooth_ivs)
 
     # Breeden-Litzenberger: f(K) = exp(r*T) * d^2C / dK^2
@@ -461,4 +484,3 @@ def main() -> int:
 
 if __name__ == "__main__":
     sys.exit(main())
-EOF
