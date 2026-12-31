@@ -1,12 +1,17 @@
+cat << 'EOF' > src/analyze_witching_hour.py
 import argparse
 import re
 import sys
 from pathlib import Path
 from typing import Tuple
 
+import matplotlib
+matplotlib.use("Agg")  # Headless backend for WSL/Linux
+import matplotlib.pyplot as plt
+import matplotlib.ticker as mtick
 import numpy as np
 import pandas as pd
-from scipy.interpolate import CubicSpline, PchipInterpolator
+from scipy.interpolate import PchipInterpolator
 from scipy.stats import norm
 
 QUARTER_END_MONTH = {1: 3, 2: 6, 3: 9, 4: 12}
@@ -45,7 +50,7 @@ def compute_breeden_litzenberger(
 ) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
     """
     Extracts the risk-neutral PDF (Q) and CDF from the Deribit option chain
-    using Black-76 and a cubic spline over the volatility smile.
+    using Black-76 and a shape-preserving PCHIP interpolator over the IV smile.
     """
     liquid = df[df["open_interest_btc"] > 0].copy()
     if liquid["strike"].nunique() < 4:
@@ -58,11 +63,11 @@ def compute_breeden_litzenberger(
     strikes = smile.index.to_numpy(dtype=float)
     ivs = smile.to_numpy(dtype=float)
 
-    cs = CubicSpline(strikes, ivs, extrapolate=True)
+    iv_interp = PchipInterpolator(strikes, ivs, extrapolate=True)
     strike_grid = np.linspace(strikes.min(), strikes.max(), grid_points)
     dK = strike_grid[1] - strike_grid[0]
 
-    smooth_ivs = np.clip(cs(strike_grid), 0.05, 3.0)
+    smooth_ivs = np.clip(iv_interp(strike_grid), 0.05, 3.0)
     call_prices = black76_call(F, strike_grid, T, r, smooth_ivs)
 
     # Breeden-Litzenberger: f(K) = exp(r*T) * d^2C / dK^2
@@ -143,11 +148,13 @@ def dist_quantiles(grid: np.ndarray, pdf: np.ndarray, cdf: np.ndarray) -> dict[s
     mean_val = float(np.trapezoid(grid * pdf, grid))
     return {
         "mean": mean_val,
+        "p05": float(np.interp(0.05, cdf, grid)),
         "p10": float(np.interp(0.10, cdf, grid)),
         "p25": float(np.interp(0.25, cdf, grid)),
         "p50": float(np.interp(0.50, cdf, grid)),
         "p75": float(np.interp(0.75, cdf, grid)),
         "p90": float(np.interp(0.90, cdf, grid)),
+        "p95": float(np.interp(0.95, cdf, grid)),
     }
 
 
@@ -222,6 +229,105 @@ def evaluate_oi_and_ev(
     return pd.DataFrame(results)
 
 
+def generate_witching_hour_chart(
+    output_path: Path,
+    year: int,
+    quarter: int,
+    exp_date: str,
+    dte: float,
+    forward: float,
+    max_pain: float,
+    strike_grid: np.ndarray,
+    q_pdf: np.ndarray,
+    q_stats: dict[str, float],
+    strikes_df: pd.DataFrame,
+    p_pdf: np.ndarray | None = None,
+    p_stats: dict[str, float] | None = None,
+    wl_band: str = "mid",
+) -> None:
+    """
+    Generates a two-panel newsletter-ready PNG:
+      Top: Deribit Risk-Neutral (Q) vs. WhiteLightning Physical (P) probability density
+      Bottom: Call & Put Open Interest walls ($M) aligned by strike
+    """
+    plt.rcParams.update(
+        {
+            "font.family": "sans-serif",
+            "axes.edgecolor": "#CCCCCC",
+            "axes.linewidth": 0.8,
+        }
+    )
+
+    fig, (ax_pdf, ax_oi) = plt.subplots(
+        2, 1, figsize=(11, 7.2), sharex=True, gridspec_kw={"height_ratios": [2.2, 1.0], "hspace": 0.08}
+    )
+    fig.patch.set_facecolor("white")
+
+    # Smart X-axis bounds focused on active probability mass
+    x_min = min(q_stats["p05"], p_stats["p05"] if p_stats else q_stats["p05"]) * 0.78
+    x_max = max(q_stats["p95"], p_stats["p95"] if p_stats else q_stats["p95"]) * 1.18
+    x_min = max(x_min, strike_grid.min())
+    x_max = min(x_max, strike_grid.max())
+
+    # --- Top Panel: Probability Densities ---
+    # Scale PDF to probability per $1,000 strike interval for intuitive reading
+    q_scaled = q_pdf * 1000.0
+    ax_pdf.plot(strike_grid, q_scaled, color="#1D4E89", lw=2.2, label=f"Deribit Implied (Q) — Median: ${q_stats['p50']:,.0f}")
+    ax_pdf.fill_between(strike_grid, q_scaled, color="#1D4E89", alpha=0.14)
+
+    if p_pdf is not None and p_stats is not None:
+        p_scaled = p_pdf * 1000.0
+        ax_pdf.plot(
+            strike_grid,
+            p_scaled,
+            color="#D95F02",
+            lw=2.2,
+            label=f"WhiteLightning (P, {wl_band}) — Median: ${p_stats['p50']:,.0f}",
+        )
+        ax_pdf.fill_between(strike_grid, p_scaled, color="#D95F02", alpha=0.14)
+
+    ax_pdf.axvline(forward, color="#333333", ls="--", lw=1.3, label=f"Forward Reference: ${forward:,.0f}")
+    ax_pdf.axvline(max_pain, color="#7B2CBF", ls=":", lw=1.6, label=f"Max Pain: ${max_pain:,.0f}")
+
+    ax_pdf.set_ylabel("Probability per $1k Bin", fontsize=10, fontweight="bold", color="#222222")
+    ax_pdf.yaxis.set_major_formatter(mtick.PercentFormatter(xmax=1.0, decimals=1))
+    ax_pdf.grid(True, linestyle="--", alpha=0.35)
+    ax_pdf.legend(loc="upper right", frameon=True, facecolor="white", framealpha=0.92, fontsize=9)
+
+    title_str = f"BTC Witching Hour: {year}-Q{quarter} Quarterly Expiry ({exp_date}, {dte:.1f} DTE)"
+    if p_stats is not None:
+        div = p_stats["p50"] - q_stats["p50"]
+        subtitle_str = f"P vs. Q Median Divergence: {div:+,.0f} USD  |  Deribit P10–P90: ${q_stats['p10']/1e3:.1f}k–${q_stats['p90']/1e3:.1f}k  |  WL P10–P90: ${p_stats['p10']/1e3:.1f}k–${p_stats['p90']/1e3:.1f}k"
+    else:
+        subtitle_str = f"Deribit Implied P10–P90: ${q_stats['p10']/1e3:.1f}k–${q_stats['p90']/1e3:.1f}k"
+
+    ax_pdf.set_title(f"{title_str}\n{subtitle_str}", fontsize=11.5, fontweight="bold", pad=12, color="#111111")
+
+    # --- Bottom Panel: Open Interest Walls ---
+    visible_oi = strikes_df[(strikes_df["strike"] >= x_min) & (strikes_df["strike"] <= x_max)]
+    calls_oi = visible_oi[visible_oi["option_type"] == "call"].groupby("strike")["open_interest_usd"].sum() / 1e6
+    puts_oi = visible_oi[visible_oi["option_type"] == "put"].groupby("strike")["open_interest_usd"].sum() / 1e6
+
+    all_strikes = np.sort(visible_oi["strike"].unique())
+    bar_width = (np.median(np.diff(all_strikes)) * 0.38) if len(all_strikes) > 1 else 500.0
+
+    ax_oi.bar(calls_oi.index + bar_width / 2, calls_oi.values, width=bar_width, color="#2A9D8F", alpha=0.85, label="Call OI ($M)")
+    ax_oi.bar(puts_oi.index - bar_width / 2, puts_oi.values, width=bar_width, color="#E76F51", alpha=0.85, label="Put OI ($M)")
+    ax_oi.axvline(forward, color="#333333", ls="--", lw=1.3)
+    ax_oi.axvline(max_pain, color="#7B2CBF", ls=":", lw=1.6)
+
+    ax_oi.set_ylabel("Open Interest ($M)", fontsize=10, fontweight="bold", color="#222222")
+    ax_oi.set_xlabel("BTC Strike / Terminal Price (USD)", fontsize=10, fontweight="bold", color="#222222")
+    ax_oi.xaxis.set_major_formatter(mtick.FuncFormatter(lambda x, _: f"${x/1e3:,.0f}k"))
+    ax_oi.set_xlim(x_min, x_max)
+    ax_oi.grid(True, linestyle="--", alpha=0.35)
+    ax_oi.legend(loc="upper right", frameon=True, facecolor="white", framealpha=0.92, fontsize=9)
+
+    fig.tight_layout()
+    fig.savefig(output_path, dpi=180, bbox_inches="tight")
+    plt.close(fig)
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(
         description="Analyze Deribit quarterly options (Q) vs. WhiteLightning (P) for btc-sim-witchinghour."
@@ -229,7 +335,12 @@ def main() -> int:
     parser.add_argument("--quarter", type=str, default=None, help="Target quarter in YYYY-Q format (e.g., 2027-1).")
     parser.add_argument("--data-dir", type=Path, default=Path("data"), help="Directory containing Deribit CSVs.")
     parser.add_argument("--output-dir", type=Path, default=Path("output"), help="Directory for analysis outputs.")
-    parser.add_argument("--risk-free-rate", type=float, default=0.045, help="Annualized risk-free rate (default: 0.045).")
+    parser.add_argument(
+        "--risk-free-rate",
+        type=float,
+        default=0.0,
+        help="Annualized risk-free rate (default: 0.0 for Deribit inverse options).",
+    )
     parser.add_argument("--wl-csv", type=Path, default=None, help="Optional path to WhiteLightning monthly_forecast.csv.")
     parser.add_argument(
         "--wl-band",
@@ -238,6 +349,7 @@ def main() -> int:
         default="mid",
         help="Which WhiteLightning monthly band to use: mid (default), low, or high.",
     )
+    parser.add_argument("--no-plot", action="store_true", help="Skip generating the PNG chart.")
     args = parser.parse_args()
 
     try:
@@ -267,7 +379,7 @@ def main() -> int:
             dist_df["p_cdf"] = p_cdf
             eval_pdf, eval_cdf, eval_label = p_pdf, p_cdf, f"WhiteLightning (P, {args.wl_band})"
         else:
-            p_stats = None
+            p_pdf, p_stats = None, None
             eval_pdf, eval_cdf, eval_label = q_pdf, q_cdf, "Deribit Implied (Q)"
 
         strikes_df = evaluate_oi_and_ev(df, strike_grid, eval_pdf, eval_cdf, args.risk_free_rate)
@@ -277,6 +389,25 @@ def main() -> int:
         dist_out = args.output_dir / f"witching_hour_{year}_Q{quarter}_dist.csv"
         strikes_df.to_csv(strikes_out, index=False)
         dist_df.to_csv(dist_out, index=False)
+
+        chart_out = args.output_dir / f"witching_hour_{year}_Q{quarter}.png"
+        if not args.no_plot:
+            generate_witching_hour_chart(
+                output_path=chart_out,
+                year=year,
+                quarter=quarter,
+                exp_date=exp_date,
+                dte=dte,
+                forward=forward,
+                max_pain=max_pain,
+                strike_grid=strike_grid,
+                q_pdf=q_pdf,
+                q_stats=q_stats,
+                strikes_df=strikes_df,
+                p_pdf=p_pdf,
+                p_stats=p_stats,
+                wl_band=args.wl_band,
+            )
 
         calls = strikes_df[strikes_df["option_type"] == "call"]
         puts = strikes_df[strikes_df["option_type"] == "put"]
@@ -316,6 +447,8 @@ def main() -> int:
 
         print(f"\nSaved strike breakdown to {strikes_out}")
         print(f"Saved distribution grid to {dist_out}")
+        if not args.no_plot:
+            print(f"Saved chart to {chart_out}")
         return 0
 
     except QuarterError as exc:
@@ -328,3 +461,4 @@ def main() -> int:
 
 if __name__ == "__main__":
     sys.exit(main())
+EOF
